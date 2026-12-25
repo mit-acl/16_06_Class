@@ -17,6 +17,11 @@ Frequency response (like the WaveForms Network Analyzer):
     plt.semilogx(sw.f, sw.mag)              # |y/r|
 
 Wiring for both: W1 = reference r (also to scope 2+), scope 1+ = output y, scope 1- and 2- to ground.
+
+Plain scope view (like the WaveForms Wavegen + Scope): a sine (or square / triangle) on W1 and a few
+periods of both scope channels:
+
+    sc = ad2.scope_test("sine", freq=10, amp=1.0, filename="data/lab1_sine.csv")
 """
 import sys
 import time
@@ -25,11 +30,12 @@ from types import SimpleNamespace
 
 import numpy as np
 
-__version__ = "16.06-0.17"
+__version__ = "16.06-0.18"
 
 # WaveForms SDK constants (from dwfconstants.py)
 _funcSine = 1
 _funcSquare = 2
+_funcTriangle = 3
 _trigsrcDetectorAnalogIn = 2
 _trigsrcAnalogOut1 = 7
 _trigtypeEdge = 0
@@ -258,11 +264,15 @@ class _SatCounter:
             if port is None:
                 return
             ser = t4._open(port)
-            if "sat" in t4._send(ser, "satreset"):
+            try:
+                ok = "sat" in t4._send(ser, "satreset")
+            except Exception:      # T4 code without serial commands (e.g. Lab 1, Lab 2)
+                ok = False
+            if ok:
                 self.ser = ser
             else:
                 ser.close()
-        except Exception:          # no pyserial, port busy, old T4 code: skip the count
+        except Exception:          # no pyserial, port busy: skip the count
             self.ser = None
 
     def reset(self):
@@ -539,6 +549,126 @@ def square_wave_test(amp=0.1, freq=5.0, offset=1.65, n_avg=32, fs=100e3, t_befor
     node = _EXPECT.get("node") if node is None else node
     scope2 = _EXPECT.get("scope2") if scope2 is None else scope2
     _warn_setup(res, _check_square(res, node, scope2))
+    return res
+
+
+def scope_test(func="sine", freq=10.0, amp=1.0, offset=1.65, periods=3, n_avg=1, ch_range=5.0,
+               labels=("ch1", "ch2"), filename=None, verbose=True, plot=True):
+    """
+    Put a waveform on W1 and record a few periods of scope channels 1 and 2 (like the WaveForms
+    Wavegen + Scope tools). t = 0 is the start of a W1 period (W1 trigger), so traces line up.
+
+    Parameters
+    ----------
+    func : "sine", "square" or "triangle"
+        W1 waveform.
+    freq, amp, offset : float
+        W1 frequency (Hz), amplitude (V, so W1 swings offset +- amp) and offset (V). Keep the signal
+        inside 0-3.3 V when it goes to the Teensy: offset 1.65 V and amp <= 1.5 V.
+    periods : float
+        Length of the record, in W1 periods.
+    n_avg : int
+        Number of triggered records to average (1 = a single record, as the Scope shows it).
+    ch_range : float
+        Scope input range (V, total), centered on `offset`: 5 V covers offset +- 2.5 V.
+    labels : (str, str)
+        Names for channels 1 and 2 in the plot and printout, e.g. ("OUTA", "OUTB").
+    filename : str or None
+        If given, save "Time (s), Channel 1 (V), Channel 2 (V)" to this CSV file (read it back with
+        read_square_wave).
+
+    Returns
+    -------
+    SimpleNamespace with t, ch1, ch2 (numpy arrays, volts), gain (least-squares slope of ch1 against
+    ch2, both about their means: the amplitude ratio ch1/ch2 for signals in phase) and the settings.
+    """
+    codes = {"sine": _funcSine, "square": _funcSquare, "triangle": _funcTriangle}
+    if func not in codes:
+        raise ValueError(f"func must be one of {list(codes)}")
+    dwf = _load_dwf()
+    h = _open(dwf)
+    t_window = periods / freq
+    try:
+        nmin, nmax = c_int(), c_int()
+        dwf.FDwfAnalogInBufferSizeInfo(h, byref(nmin), byref(nmax))
+        N = min(nmax.value, 8192)
+        dwf.FDwfAnalogOutNodeEnableSet(h, c_int(0), c_int(0), c_int(1))
+        dwf.FDwfAnalogOutNodeFunctionSet(h, c_int(0), c_int(0), c_byte(codes[func]))
+        dwf.FDwfAnalogOutNodeFrequencySet(h, c_int(0), c_int(0), c_double(freq))
+        dwf.FDwfAnalogOutNodeAmplitudeSet(h, c_int(0), c_int(0), c_double(amp))
+        dwf.FDwfAnalogOutNodeOffsetSet(h, c_int(0), c_int(0), c_double(offset))
+        dwf.FDwfAnalogOutConfigure(h, c_int(0), c_int(1))
+        time.sleep(0.5)
+
+        fs_act = c_double()
+        dwf.FDwfAnalogInFrequencySet(h, c_double(min(100e6, N / t_window)))
+        dwf.FDwfAnalogInFrequencyGet(h, byref(fs_act))
+        fs = fs_act.value
+        N = min(N, int(np.ceil(t_window * fs)))
+        dwf.FDwfAnalogInBufferSizeSet(h, c_int(N))
+        for ch in (0, 1):
+            dwf.FDwfAnalogInChannelEnableSet(h, c_int(ch), c_int(1))
+            dwf.FDwfAnalogInChannelRangeSet(h, c_int(ch), c_double(ch_range))
+            dwf.FDwfAnalogInChannelOffsetSet(h, c_int(ch), c_double(offset))
+        dwf.FDwfAnalogInTriggerSourceSet(h, c_byte(_trigsrcAnalogOut1))
+        dwf.FDwfAnalogInTriggerTypeSet(h, c_int(_trigtypeEdge))
+        dwf.FDwfAnalogInTriggerConditionSet(h, c_int(_trigcondRisingPositive))
+        dwf.FDwfAnalogInTriggerAutoTimeoutSet(h, c_double(0))
+        dwf.FDwfAnalogInTriggerPositionSet(h, c_double(N / fs / 2))     # trigger at the start of the record
+        dwf.FDwfAnalogInConfigure(h, c_int(1), c_int(0))
+        time.sleep(0.2)
+
+        buf = (c_double * N)()
+        s1, s2 = np.zeros(N), np.zeros(N)
+        sts = c_byte()
+        timeout = 2 * t_window + 2 / freq + 1
+        for _ in _progress(range(n_avg), n_avg, "Averaging", verbose and n_avg > 1):
+            dwf.FDwfAnalogInConfigure(h, c_int(0), c_int(1))
+            t0 = time.time()
+            while True:
+                dwf.FDwfAnalogInStatus(h, c_int(1), byref(sts))
+                if sts.value == _DwfStateDone:
+                    break
+                if time.time() - t0 > timeout:
+                    raise RuntimeError("Scope did not trigger: check the AD2 USB connection.")
+                time.sleep(0.005)
+            dwf.FDwfAnalogInStatusData(h, c_int(0), buf, c_int(N)); s1 += np.frombuffer(buf)
+            dwf.FDwfAnalogInStatusData(h, c_int(1), buf, c_int(N)); s2 += np.frombuffer(buf)
+    finally:
+        dwf.FDwfAnalogOutConfigure(h, c_int(0), c_int(0))
+        dwf.FDwfDeviceCloseAll()
+
+    t = np.arange(N) / fs
+    ch1, ch2 = s1 / n_avg, s2 / n_avg
+    d1, d2 = ch1 - ch1.mean(), ch2 - ch2.mean()
+    gain = float(np.dot(d1, d2) / np.dot(d2, d2)) if np.dot(d2, d2) > 0 else float("nan")
+    res = SimpleNamespace(t=t, ch1=ch1, ch2=ch2, gain=gain, func=func, amp=amp, freq=freq, offset=offset,
+                          n_avg=n_avg, fs=fs)
+    lo, hi = offset - ch_range / 2 + 0.02, offset + ch_range / 2 - 0.02
+    over = [lab for lab, c in zip(labels, (ch1, ch2)) if c.min() < lo or c.max() > hi]
+    if filename:
+        np.savetxt(filename, np.column_stack([t, ch1, ch2]), delimiter=",",
+                   header=f"AD2 scope: W1 {func} amp {amp} V, {freq} Hz, offset {offset} V, avg of {n_avg}\n"
+                          "Time (s),Channel 1 (V),Channel 2 (V)", comments="#")
+        if verbose:
+            print(f"Saved {filename}")
+    if verbose:
+        for lab, c in zip(labels, (ch1, ch2)):
+            print(f"{lab}: mean {c.mean():.3f} V, min {c.min():.3f} V, max {c.max():.3f} V "
+                  f"(peak-to-peak {c.max() - c.min():.3f} V)")
+        print(f"{labels[0]}/{labels[1]} amplitude ratio (least squares): {gain:.3f}")
+        if over:
+            print(f"Warning: {', '.join(over)} went outside the scope range ({lo:.2f} to {hi:.2f} V); "
+                  "reduce amp or raise ch_range.")
+    if plot:
+        import matplotlib.pyplot as plt
+        fig, ax = plt.subplots(figsize=(7, 3.5), constrained_layout=True)
+        ax.plot(1e3 * t, ch1, label=labels[0])
+        ax.plot(1e3 * t, ch2, label=labels[1])
+        ax.set_xlabel("Time [ms]"); ax.set_ylabel("V"); ax.grid(True, alpha=0.4); ax.legend()
+        avg = f", avg of {n_avg}" if n_avg > 1 else ""
+        ax.set_title(f"Scope: W1 {func}, {freq:g} Hz, amp {amp} V{avg}", loc="left")
+        plt.show()
     return res
 
 
