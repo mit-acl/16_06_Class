@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-__version__ = "16.06-0.10"
+__version__ = "16.06-0.12"
 
 # WaveForms SDK constants (from dwfconstants.py)
 _funcSine = 1
@@ -84,11 +84,24 @@ class _LivePlot:
         self.ax[0].set_title(f"Frequency sweep: amp {amp} V", loc="left")
         for a in self.ax:
             a.set_xlim(f_start, f_stop); a.grid(True, which="both", alpha=0.4)
+        self.wout = self.handle = None
         if self.inline:
             from IPython.display import display
-            self.handle = display(self.fig, display_id=True)
+            try:   # an Output widget of its own: also refreshes inside run_button's output (VS Code)
+                import ipywidgets as widgets
+                self.wout = widgets.Output()
+                display(self.wout)
+                self._show()
+            except Exception:
+                self.handle = display(self.fig, display_id=True)
         else:
             plt.ion(); plt.show(block=False)
+
+    def _show(self):
+        from IPython.display import display, clear_output
+        with self.wout:
+            clear_output(wait=True)
+            display(self.fig)
 
     def update(self, f, H, force=False):
         if not force and time.time() - self.t_last < self.every:
@@ -106,7 +119,9 @@ class _LivePlot:
                 mid = 0.5 * (lo + hi)
                 lo, hi = mid - span / 2, mid + span / 2
             a.set_ylim(lo, hi)
-        if self.inline:
+        if self.wout is not None:
+            self._show()
+        elif self.inline:
             self.handle.update(self.fig)
         else:
             self.fig.canvas.draw_idle(); self.plt.pause(0.001)
@@ -207,6 +222,68 @@ def _check_sweep(res, node):
     return msgs
 
 
+class _SatCounter:
+    """The T4's count of control cycles in which u clipped (Lab3.ino "satreset"/"status"), read over
+    one serial connection. Inactive (all methods do nothing) if check_sat is False, no Teensy is
+    connected, or its code does not count saturation. Only the measurement windows are counted: the
+    jumps in r when W1 starts or changes frequency can clip u briefly, but they are over before the
+    data is recorded."""
+
+    def __init__(self, check_sat):
+        self.ser = None
+        if not check_sat:
+            return
+        try:
+            from . import t4
+            self._t4 = t4
+            port = t4.find_teensy()
+            if port is None:
+                return
+            ser = t4._open(port)
+            if "sat" in t4._send(ser, "satreset"):
+                self.ser = ser
+            else:
+                ser.close()
+        except Exception:          # no pyserial, port busy, old T4 code: skip the count
+            self.ser = None
+
+    def reset(self):
+        if self.ser:
+            self._t4._send(self.ser, "satreset")
+
+    def read(self):
+        """(sat, n) since the last reset, or None."""
+        if not self.ser:
+            return None
+        got = self._t4._send(self.ser, "status")
+        return got["sat"], got["n"]
+
+    def close(self):
+        if self.ser:
+            self.ser.close()
+            self.ser = None
+
+
+def _report_sat(res, sat_n, verbose, f_sat=None, half_period=None):
+    """Print the saturation result of a test (res.sat = (sat, n) or None). For a square wave, pass
+    half_period (s) to also report how long u stays clipped after each edge."""
+    res.sat = sat_n
+    if sat_n is None:
+        return
+    sat, n = sat_n
+    if sat:
+        where = ""
+        if f_sat is not None and len(f_sat):
+            where = (f" at {len(f_sat)} frequenc{'y' if len(f_sat) == 1 else 'ies'} "
+                     f"({f_sat[0]:.3g}-{f_sat[-1]:.3g} Hz)")
+        if half_period:
+            where += f", i.e. for about {1e3 * half_period * sat / n:.2g} ms after each edge"
+        print(f"*** SATURATION WARNING: u clipped in {sat:,} of {n:,} control cycles while measuring{where}. "
+              "That part of the data is not the linear response: reduce amp and repeat.")
+    elif verbose:
+        print(f"Saturation check: u stayed inside the DAC range in all {n:,} control cycles while measuring.")
+
+
 def _run_with_expect(conditions, run):
     global _EXPECT
     _EXPECT = _parse_setup(conditions)
@@ -305,7 +382,7 @@ def confirm_setup(test, conditions, check=None):
 
 def square_wave_test(amp=0.1, freq=5.0, offset=1.65, n_avg=32, fs=100e3, t_before=0.005, t_window=0.05,
                      ch_range=5.0, trigger="W1", trig_level=1.65, filename=None, verbose=True,
-                     plot=True, node=None, scope2=None):
+                     plot=True, node=None, scope2=None, check_sat=True):
     """
     Apply a square wave on W1 and record scope channels 1 and 2 around its rising edges.
 
@@ -335,6 +412,9 @@ def square_wave_test(amp=0.1, freq=5.0, offset=1.65, n_avg=32, fs=100e3, t_befor
         Expected setup, checked against the data: node = 3 or 5 (where A9 and scope 1+ are) and
         scope2 = True (on W1) or False (unplugged). A mismatch prints a SETUP WARNING (also in
         res.setup_warnings). Inside run_button they are taken from its checklist.
+    check_sat : bool
+        If a Teensy running Lab3.ino is connected, zero its saturation count before the test and
+        report afterwards how many control cycles u clipped in (res.sat = (sat, n)).
 
     Returns
     -------
@@ -342,6 +422,8 @@ def square_wave_test(amp=0.1, freq=5.0, offset=1.65, n_avg=32, fs=100e3, t_befor
     """
     dwf = _load_dwf()
     h = _open(dwf)
+    sat = _SatCounter(check_sat)
+    sat_n = None
     N = int(round(t_window * fs))
     pos = t_window / 2 - t_before          # trigger position relative to the buffer center
     try:
@@ -379,6 +461,7 @@ def square_wave_test(amp=0.1, freq=5.0, offset=1.65, n_avg=32, fs=100e3, t_befor
         s1, s2 = np.zeros(N), np.zeros(N)
         sts = c_byte()
         timeout = 2 / freq + 1
+        sat.reset()                                 # W1 start-up is over; count from here
         for _ in _progress(range(n_avg), n_avg, "Averaging", verbose and n_avg > 1):
             dwf.FDwfAnalogInConfigure(h, c_int(0), c_int(1))
             t0 = time.time()
@@ -391,13 +474,16 @@ def square_wave_test(amp=0.1, freq=5.0, offset=1.65, n_avg=32, fs=100e3, t_befor
                 time.sleep(0.005)
             dwf.FDwfAnalogInStatusData(h, c_int(0), buf, c_int(N)); s1 += np.frombuffer(buf)
             dwf.FDwfAnalogInStatusData(h, c_int(1), buf, c_int(N)); s2 += np.frombuffer(buf)
+        sat_n = sat.read()
     finally:
         dwf.FDwfAnalogOutConfigure(h, c_int(0), c_int(0))
         dwf.FDwfDeviceCloseAll()
+        sat.close()
 
     t = (np.arange(N) - N / 2) / fs + pos
     res = SimpleNamespace(t=t, ch1=s1 / n_avg, ch2=s2 / n_avg, amp=amp, freq=freq, offset=offset,
                           n_avg=n_avg, fs=fs)
+    _report_sat(res, sat_n, verbose, half_period=0.5 / freq)
     if filename:
         np.savetxt(filename, np.column_stack([res.t, res.ch1, res.ch2]), delimiter=",",
                    header=f"AD2 square wave: W1 amp {amp} V, {freq} Hz, offset {offset} V, avg of {n_avg}\n"
@@ -423,7 +509,8 @@ def square_wave_test(amp=0.1, freq=5.0, offset=1.65, n_avg=32, fs=100e3, t_befor
 
 
 def frequency_sweep(f_start=10.0, f_stop=3000.0, steps=201, amp=0.1, offset=1.65, min_periods=16,
-                    settle=0.05, ch_range=5.0, filename=None, verbose=True, plot=True, node=None):
+                    settle=0.05, ch_range=5.0, filename=None, verbose=True, plot=True, node=None,
+                    check_sat=True):
     """
     Measure the frequency response y/r with W1 = r, like the WaveForms Network Analyzer (Bode).
 
@@ -458,6 +545,9 @@ def frequency_sweep(f_start=10.0, f_stop=3000.0, steps=201, amp=0.1, offset=1.65
         Expected sensor node (3 or 5), checked against |y/r| near 300 Hz; the sweep also checks that
         scope 2 carries r. A mismatch prints a SETUP WARNING (also in res.setup_warnings). Inside
         run_button the node is taken from its checklist.
+    check_sat : bool
+        If a Teensy running Lab3.ino is connected, report how many control cycles u clipped in during
+        the sweep (res.sat = (sat, n)), as in square_wave_test.
 
     Returns
     -------
@@ -468,8 +558,10 @@ def frequency_sweep(f_start=10.0, f_stop=3000.0, steps=201, amp=0.1, offset=1.65
     # AnalogImpedance ("network analyzer") functions returned NaN gains with WaveForms SDK 3.20.1.
     dwf = _load_dwf()
     h = _open(dwf)
+    sat = _SatCounter(check_sat)
     f = np.logspace(np.log10(f_start), np.log10(f_stop), steps)
     H, mag_r, warn_f = np.zeros(steps, complex), np.zeros(steps), []
+    sat_f, n_f = np.zeros(steps, int), np.zeros(steps, int)   # clipped / all control cycles at each f
     sts = c_byte()
     t_start = time.time()
     lo, hi = offset - ch_range / 2 + 0.02, offset + ch_range / 2 - 0.02
@@ -500,6 +592,7 @@ def frequency_sweep(f_start=10.0, f_stop=3000.0, steps=201, amp=0.1, offset=1.65
             fs = fs_act.value
             N = min(n_max, int(np.ceil(min_periods / hz * fs)))
             dwf.FDwfAnalogInBufferSizeSet(h, c_int(N))
+            sat.reset()                                         # count only while recording
             dwf.FDwfAnalogInConfigure(h, c_int(1), c_int(1))
             t0 = time.time()
             while True:
@@ -509,6 +602,9 @@ def frequency_sweep(f_start=10.0, f_stop=3000.0, steps=201, amp=0.1, offset=1.65
                 if time.time() - t0 > 5 + 2 * N / fs:
                     raise RuntimeError("Sweep timed out: check the AD2 connection.")
                 time.sleep(0.001)
+            sn = sat.read()
+            if sn:
+                sat_f[i], n_f[i] = sn
             buf = (c_double * N)()
             dwf.FDwfAnalogInStatusData(h, c_int(0), buf, c_int(N)); y = np.frombuffer(buf).copy()
             dwf.FDwfAnalogInStatusData(h, c_int(1), buf, c_int(N)); r = np.frombuffer(buf).copy()
@@ -527,10 +623,15 @@ def frequency_sweep(f_start=10.0, f_stop=3000.0, steps=201, amp=0.1, offset=1.65
     finally:
         dwf.FDwfAnalogOutConfigure(h, c_int(0), c_int(0))
         dwf.FDwfDeviceCloseAll()
+        counted = sat.ser is not None
+        sat.close()
 
     mag, phase = np.abs(H), np.degrees(np.unwrap(np.angle(H)))
     res = SimpleNamespace(f=f, mag=mag, phase=phase, mag_r=mag_r, H=H,
-                          amp=amp, offset=offset, min_periods=min_periods, warnings=sorted(set(warn_f)))
+                          amp=amp, offset=offset, min_periods=min_periods, warnings=sorted(set(warn_f)),
+                          sat_f=sat_f if counted else None)
+    _report_sat(res, (int(sat_f.sum()), int(n_f.sum())) if counted else None, verbose,
+                f_sat=f[sat_f > 0])
     if filename:
         np.savetxt(filename, np.column_stack([f, mag, phase, res.mag_r]), delimiter=",",
                    header=f"AD2 frequency sweep (courseutils.ad2): W1 amp {amp} V, offset {offset} V, "

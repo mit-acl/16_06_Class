@@ -9,6 +9,10 @@ The board answers each command with the gains it is now using, e.g. "Kp=10.0000 
     t4.set_gains(Kp=5, Kff=1, Kd=0)          # G3: gain only
     t4.set_gains(Kp=10, Kff=1, Kd=10/600)    # G5: PD, zero at 600 rad/s
     t4.get_gains()                           # what the board is using now
+    t4.sat_reset(); ...; t4.sat_count()      # (cycles in which u clipped, all cycles) in between
+
+courseutils.ad2 uses sat_reset/sat_count around each capture when a Teensy is connected, and
+reports how often u saturated during the test.
 
 Only one program can use the serial port at a time: close the PlatformIO / Arduino serial monitor first.
 """
@@ -19,7 +23,7 @@ import time
 import serial
 import serial.tools.list_ports
 
-__version__ = "16.06-0.1"
+__version__ = "16.06-0.2"
 
 BAUD = 115200
 PORT_HINT = ""   # set to part of the port name (e.g. "usbmodem1480" or "COM5") if the wrong port is picked
@@ -80,7 +84,16 @@ def find_port(preferred_port=None, verbose=False):
     return ranked[0].device
 
 
-_reply = re.compile(r"Kp=([-0-9.]+) Kff=([-0-9.]+) Kd=([-0-9.]+) use_Kd=(\d)")
+_reply = re.compile(r"Kp=([-0-9.]+) Kff=([-0-9.]+) Kd=([-0-9.]+) use_Kd=(\d)(?: sat=(\d+) n=(\d+))?")
+
+
+def find_teensy():
+    """The serial port of a connected Teensy (USB VID:PID 16C0:0483), or None. Unlike find_port,
+    never guesses another device."""
+    for p in serial.tools.list_ports.comports():
+        if (p.vid, p.pid) == (0x16C0, 0x0483) or "teensy" in (p.description or "").lower():
+            return p.device
+    return None
 
 
 def _send(ser, line, timeout=1.0):
@@ -92,8 +105,11 @@ def _send(ser, line, timeout=1.0):
         txt = ser.readline().decode("ascii", errors="replace").strip()
         m = _reply.search(txt)
         if m:
-            return dict(Kp=float(m.group(1)), Kff=float(m.group(2)), Kd=float(m.group(3)),
-                        use_Kd=bool(int(m.group(4))))
+            out = dict(Kp=float(m.group(1)), Kff=float(m.group(2)), Kd=float(m.group(3)),
+                       use_Kd=bool(int(m.group(4))))
+            if m.group(5) is not None:
+                out.update(sat=int(m.group(5)), n=int(m.group(6)))
+            return out
         if txt.startswith("unknown command"):
             raise RuntimeError(f"T4: {txt}")
     raise RuntimeError(f"No reply from the T4 to '{line}'. Is Lab3.ino (with serial gains) uploaded, "
@@ -133,3 +149,17 @@ def set_gains(Kp=None, Kff=None, Kd=None, port=None, verbose=True):
 def get_gains(port=None, verbose=True):
     """Ask the T4 which gains it is using now."""
     return set_gains(port=port, verbose=verbose)
+
+
+def sat_reset(port=None):
+    """Zero the T4's saturation count (control cycles in which u clipped)."""
+    with _open(port) as ser:
+        return _send(ser, "satreset")
+
+
+def sat_count(port=None):
+    """(sat, n): control cycles in which u clipped, and all control cycles, since sat_reset().
+    Returns None if the code on the T4 does not count saturation."""
+    with _open(port) as ser:
+        got = _send(ser, "status")
+    return (got["sat"], got["n"]) if "sat" in got else None
