@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-__version__ = "16.06-0.8"
+__version__ = "16.06-0.9"
 
 # WaveForms SDK constants (from dwfconstants.py)
 _funcSine = 1
@@ -74,6 +74,7 @@ class _LivePlot:
         import matplotlib
         import matplotlib.pyplot as plt
         self.plt, self.every, self.t_last = plt, every, 0.0
+        self.min_span_mag, self.min_span_ph = 0.5, 90.0   # smallest y ranges shown (|y/r|, degrees)
         self.inline = "inline" in matplotlib.get_backend().lower()
         self.fig, self.ax = plt.subplots(2, 1, figsize=(7, 5), sharex=True, constrained_layout=True)
         self.l_mag, = self.ax[0].semilogx([], [], ".-", ms=3)
@@ -95,8 +96,16 @@ class _LivePlot:
         self.t_last = time.time()
         self.l_mag.set_data(f, np.abs(H))
         self.l_ph.set_data(f, np.degrees(np.unwrap(np.angle(H))))
-        for a in self.ax:
+        # autoscale, but never narrower than a minimum span (and always showing |y/r| = 1 and 0 deg),
+        # so a nearly flat start of the sweep does not blow small noise up to full height
+        for a, span, ref in ((self.ax[0], self.min_span_mag, 1.0), (self.ax[1], self.min_span_ph, 0.0)):
             a.relim(); a.autoscale_view(scalex=False)
+            lo, hi = a.get_ylim()
+            lo, hi = min(lo, ref), max(hi, ref)
+            if hi - lo < span:
+                mid = 0.5 * (lo + hi)
+                lo, hi = mid - span / 2, mid + span / 2
+            a.set_ylim(lo, hi)
         if self.inline:
             self.handle.update(self.fig)
         else:
@@ -123,7 +132,68 @@ class SetupNotConfirmed(Exception):
     """Raised by confirm_setup when the bench setup is not confirmed (stops "Run All" too)."""
 
 
-def confirm_setup(test, conditions):
+CHECK_SETUP = True   # set ad2.CHECK_SETUP = False to skip the setup checks (run_button, confirm_setup)
+
+
+def _skip_check(check, test, conditions):
+    """True if the setup check is turned off (check=False, or check=None and ad2.CHECK_SETUP False)."""
+    if (CHECK_SETUP if check is None else check):
+        return False
+    print(f"Running: {test}  (setup check skipped; expected: {'; '.join(conditions)})")
+    return True
+
+
+def run_button(test, conditions, run, label="Wiring is correct: run", check=None):
+    """
+    Show the bench setup a test needs and a button; the test runs only when the button is clicked.
+    Running the cell (or "Run All") just shows the checklist and the button, so nothing is captured,
+    no gains are changed and no file is written until you click.
+
+    check=False (or ad2.CHECK_SETUP = False for every test) skips the checklist and button and runs
+    the test right away, e.g. when repeating a test with the wiring unchanged.
+
+        def test():
+            t4.set_gains(Kp=5, Kff=0, Kd=0)
+            res = ad2.square_wave_test(amp=0.1, filename=DATA / "sq_G3_K5_ff0.csv")
+            return res
+        g3_ff0 = ad2.run_button("G3 square wave, K = 5, Kff = 0",
+                                ["Sensor (A9) and scope 1+ on Node 3", "Scope 2+ on W1"], test)
+
+    Returns a SimpleNamespace whose .result is set to what run() returns, once it has run
+    (None before). The output of run() (text, progress bar, plots) appears below the button.
+    """
+    import ipywidgets as widgets
+    from IPython.display import display
+    job = SimpleNamespace(result=None, done=False)
+    if _skip_check(check, test, conditions):
+        job.result = run()
+        job.done = True
+        return job
+    items = "".join(f"<li>{c}</li>" for c in conditions)
+    head = widgets.HTML(f"<b>{test}</b><br>Before you click, check that the bench is set up like this:<ul>{items}</ul>")
+    btn = widgets.Button(description=label, button_style="warning", icon="play",
+                         layout=widgets.Layout(width="auto"))
+    out = widgets.Output()
+
+    def on_click(_):
+        btn.disabled = True
+        btn.description = "Running..."
+        out.clear_output()
+        with out:
+            try:
+                job.result = run()
+                job.done = True
+            finally:
+                btn.disabled = False
+                btn.description = label + " again" if job.done else label
+                btn.button_style = "success" if job.done else "danger"
+
+    btn.on_click(on_click)
+    display(widgets.VBox([head, btn, out]))
+    return job
+
+
+def confirm_setup(test, conditions, check=None):
     """
     Ask the user to confirm the bench setup before a capture. Put it first in each capture cell:
 
@@ -135,7 +205,10 @@ def confirm_setup(test, conditions):
 
     Prints the checklist and waits for 'y'. Any other answer (or no way to answer, e.g. a batch run)
     raises SetupNotConfirmed, so the cell stops before the AD2 is touched or a data file is written.
+    check=False (or ad2.CHECK_SETUP = False) skips the question.
     """
+    if _skip_check(check, test, conditions):
+        return
     print(f"About to run: {test}\nConfirm the bench is set up like this:")
     for c in conditions:
         print(f"  [ ] {c}")
