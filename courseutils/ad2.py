@@ -226,7 +226,7 @@ def square_wave_test(amp=0.1, freq=5.0, offset=1.65, n_avg=32, fs=100e3, t_befor
         ax.plot(1e3 * t, res.ch1, label="ch1 (y)")
         ax.plot(1e3 * t, res.ch2, label="ch2 (r)")
         ax.set_xlabel("Time [ms]"); ax.set_ylabel("V"); ax.grid(True, alpha=0.4); ax.legend()
-        ax.set_title(f"Square-wave test: amp {amp} V, avg of {n_avg}", loc="left")
+        ax.set_title(f"Raw scope data (V): amp {amp} V, avg of {n_avg}", loc="left")
         plt.show()
     return res
 
