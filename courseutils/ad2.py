@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-__version__ = "16.06-0.12"
+__version__ = "16.06-0.15"
 
 # WaveForms SDK constants (from dwfconstants.py)
 _funcSine = 1
@@ -84,24 +84,25 @@ class _LivePlot:
         self.ax[0].set_title(f"Frequency sweep: amp {amp} V", loc="left")
         for a in self.ax:
             a.set_xlim(f_start, f_stop); a.grid(True, which="both", alpha=0.4)
-        self.wout = self.handle = None
+        self.img = self.handle = None
         if self.inline:
             from IPython.display import display
-            try:   # an Output widget of its own: also refreshes inside run_button's output (VS Code)
+            try:   # one Image widget whose picture is replaced: nothing is cleared, so there is never a
+                   # second copy (clearing an Output widget inside run_button's output left one in VS Code)
                 import ipywidgets as widgets
-                self.wout = widgets.Output()
-                display(self.wout)
+                self.img = widgets.Image(format="png")
                 self._show()
+                display(self.img)
             except Exception:
                 self.handle = display(self.fig, display_id=True)
         else:
             plt.ion(); plt.show(block=False)
 
     def _show(self):
-        from IPython.display import display, clear_output
-        with self.wout:
-            clear_output(wait=True)
-            display(self.fig)
+        import io
+        buf = io.BytesIO()
+        self.fig.savefig(buf, format="png", dpi=100)
+        self.img.value = buf.getvalue()
 
     def update(self, f, H, force=False):
         if not force and time.time() - self.t_last < self.every:
@@ -112,6 +113,7 @@ class _LivePlot:
         # autoscale, but never narrower than a minimum span (and always showing |y/r| = 1 and 0 deg),
         # so a nearly flat start of the sweep does not blow small noise up to full height
         for a, span, ref in ((self.ax[0], self.min_span_mag, 1.0), (self.ax[1], self.min_span_ph, 0.0)):
+            a.set_autoscaley_on(True)          # set_ylim below turns it off; re-enable so the axis can grow
             a.relim(); a.autoscale_view(scalex=False)
             lo, hi = a.get_ylim()
             lo, hi = min(lo, ref), max(hi, ref)
@@ -119,7 +121,7 @@ class _LivePlot:
                 mid = 0.5 * (lo + hi)
                 lo, hi = mid - span / 2, mid + span / 2
             a.set_ylim(lo, hi)
-        if self.wout is not None:
+        if self.img is not None:
             self._show()
         elif self.inline:
             self.handle.update(self.fig)
@@ -331,24 +333,40 @@ def run_button(test, conditions, run, label="Wiring is correct: run", check=None
     head = widgets.HTML(f"<b>{test}</b><br>Before you click, check that the bench is set up like this:<ul>{items}</ul>")
     btn = widgets.Button(description=label, button_style="warning", icon="play",
                          layout=widgets.Layout(width="auto"))
-    out = widgets.Output()
+    # VS Code already shows output from a button click in the cell; capturing it in an Output widget
+    # as well showed everything twice. Other front ends (JupyterLab) need the Output widget.
+    use_out = BUTTON_OUTPUT_WIDGET if BUTTON_OUTPUT_WIDGET is not None else not _in_vscode()
+    out = widgets.Output() if use_out else None
 
     def on_click(_):
         btn.disabled = True
         btn.description = "Running..."
-        out.clear_output()
-        with out:
-            try:
+        if out is not None:
+            out.clear_output()
+        try:
+            if out is not None:
+                with out:
+                    job.result = _run_with_expect(conditions, run)
+            else:
                 job.result = _run_with_expect(conditions, run)
-                job.done = True
-            finally:
-                btn.disabled = False
-                btn.description = label + " again" if job.done else label
-                btn.button_style = "success" if job.done else "danger"
+            job.done = True
+        finally:
+            btn.disabled = False
+            btn.description = label + " again" if job.done else label
+            btn.button_style = "success" if job.done else "danger"
 
     btn.on_click(on_click)
-    display(widgets.VBox([head, btn, out]))
+    display(widgets.VBox([head, btn] + ([out] if out is not None else [])))
     return job
+
+
+BUTTON_OUTPUT_WIDGET = None   # None: automatic (no Output widget in VS Code); True/False to force
+
+
+def _in_vscode():
+    import os
+    return any(k in os.environ for k in ("VSCODE_PID", "VSCODE_CWD", "VSCODE_IPC_HOOK_CLI")) or \
+        "vscode" in os.environ.get("JPY_PARENT_PID_NAME", "").lower()
 
 
 def confirm_setup(test, conditions, check=None):
