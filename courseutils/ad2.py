@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-__version__ = "16.06-0.4"
+__version__ = "16.06-0.6"
 
 # WaveForms SDK constants (from dwfconstants.py)
 _funcSine = 1
@@ -369,17 +369,27 @@ def read_square_wave(filename):
     return SimpleNamespace(t=d[:, 0], ch1=d[:, 1], ch2=d[:, 2])
 
 
-def normalize_step(res, dr=None, t_settle=0.01):
+def normalize_step(res, dr=None, t_settle=0.01, use_ch2=True):
     """
     Normalize a square-wave record to a unit step starting at t = 0.
 
     Subtracts the level of ch1 just before the edge and divides by the step in r, measured from ch2
-    (or given as dr, e.g. 2*amp, when ch2 is not on r). Returns (t, y) for t >= 0.
+    (or given as dr). With use_ch2=False the step is taken as 2*amp from the W1 setting (accurate to
+    ~0.3%), so scope 2 can be unplugged: the AD2 couples about -0.7% of a fast edge on scope 2 into
+    scope 1, which shows up as a small "wrong-way" dip at the start of a slow response such as G5.
+    Returns (t, y) for t >= 0.
     """
     t = res.t
     pre = (t > -0.004) & (t < -1e-4)
+    if dr is None and not use_ch2:
+        dr = 2 * res.amp
     if dr is None:
         post = t > t[-1] - t_settle
         dr = res.ch2[post].mean() - res.ch2[pre].mean()
+        amp = getattr(res, "amp", None)
+        if amp and abs(dr) < 0.2 * 2 * amp:       # scope 2 is not on r (e.g. unplugged)
+            print(f"normalize_step: step on scope 2 is only {1e3 * dr:.1f} mV (expected {2e3 * amp:.0f} mV); "
+                  f"scope 2 is not on r, so using 2*amp instead (or pass use_ch2=False).")
+            dr = 2 * amp
     keep = t >= 0
     return t[keep], (res.ch1[keep] - res.ch1[pre].mean()) / dr
