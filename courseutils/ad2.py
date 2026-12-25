@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-__version__ = "16.06-0.15"
+__version__ = "16.06-0.17"
 
 # WaveForms SDK constants (from dwfconstants.py)
 _funcSine = 1
@@ -70,15 +70,19 @@ class _LivePlot:
     """Bode-style plot (|y/r| and phase) that fills in while the sweep runs, like the WaveForms GUI.
     In Jupyter (inline backend) it updates one displayed image; with a GUI backend it updates the window."""
 
-    def __init__(self, f_start, f_stop, amp, every=1.0):
+    def __init__(self, f_start, f_stop, amp, every=1.0, mag_scale="linear", style="b-"):
         import matplotlib
         import matplotlib.pyplot as plt
+        if mag_scale not in ("linear", "log"):
+            raise ValueError("mag_scale must be 'linear' or 'log'")
         self.plt, self.every, self.t_last = plt, every, 0.0
-        self.min_span_mag, self.min_span_ph = 0.5, 90.0   # smallest y ranges shown (|y/r|, degrees)
+        self.mag_log = mag_scale == "log"
+        # smallest y ranges shown: |y/r| (0.5 linear, or 1 decade on a log axis) and phase (degrees)
+        self.min_span_mag, self.min_span_dec, self.min_span_ph = 0.5, 1.0, 90.0
         self.inline = "inline" in matplotlib.get_backend().lower()
         self.fig, self.ax = plt.subplots(2, 1, figsize=(7, 5), sharex=True, constrained_layout=True)
-        self.l_mag, = self.ax[0].semilogx([], [], ".-", ms=3)
-        self.l_ph, = self.ax[1].semilogx([], [], ".-", ms=3)
+        self.l_mag, = (self.ax[0].loglog if self.mag_log else self.ax[0].semilogx)([], [], style)
+        self.l_ph, = self.ax[1].semilogx([], [], style)
         self.ax[0].set_ylabel("|y/r|")
         self.ax[1].set_ylabel("Phase of y/r [deg]"); self.ax[1].set_xlabel("Frequency [Hz]")
         self.ax[0].set_title(f"Frequency sweep: amp {amp} V", loc="left")
@@ -112,7 +116,19 @@ class _LivePlot:
         self.l_ph.set_data(f, np.degrees(np.unwrap(np.angle(H))))
         # autoscale, but never narrower than a minimum span (and always showing |y/r| = 1 and 0 deg),
         # so a nearly flat start of the sweep does not blow small noise up to full height
-        for a, span, ref in ((self.ax[0], self.min_span_mag, 1.0), (self.ax[1], self.min_span_ph, 0.0)):
+        axes = ((self.ax[1], self.min_span_ph, 0.0),)
+        if self.mag_log:       # log |y/r|: same rule in decades (always showing |y/r| = 1)
+            m = np.abs(H)
+            m = m[m > 0]
+            if m.size:
+                lo, hi = min(np.log10(m.min()), 0.0) - 0.1, max(np.log10(m.max()), 0.0) + 0.1
+                if hi - lo < self.min_span_dec:
+                    mid = 0.5 * (lo + hi)
+                    lo, hi = mid - self.min_span_dec / 2, mid + self.min_span_dec / 2
+                self.ax[0].set_ylim(10 ** lo, 10 ** hi)
+        else:
+            axes = ((self.ax[0], self.min_span_mag, 1.0),) + axes
+        for a, span, ref in axes:
             a.set_autoscaley_on(True)          # set_ylim below turns it off; re-enable so the axis can grow
             a.relim(); a.autoscale_view(scalex=False)
             lo, hi = a.get_ylim()
@@ -528,7 +544,7 @@ def square_wave_test(amp=0.1, freq=5.0, offset=1.65, n_avg=32, fs=100e3, t_befor
 
 def frequency_sweep(f_start=10.0, f_stop=3000.0, steps=201, amp=0.1, offset=1.65, min_periods=16,
                     settle=0.05, ch_range=5.0, filename=None, verbose=True, plot=True, node=None,
-                    check_sat=True):
+                    check_sat=True, mag_scale="linear", style="b-"):
     """
     Measure the frequency response y/r with W1 = r, like the WaveForms Network Analyzer (Bode).
 
@@ -559,6 +575,11 @@ def frequency_sweep(f_start=10.0, f_stop=3000.0, steps=201, amp=0.1, offset=1.65
     plot : bool
         If True (default), plot |y/r| and the phase of y/r against frequency (log axis); the plot
         fills in while the sweep runs.
+    mag_scale : "linear" or "log"
+        Axis for |y/r| in that plot: "linear" (default; shows where |y/r| stays near 1) or "log"
+        (Bode style; also shows the high-frequency roll-off). The data saved is the same.
+    style : str
+        Matplotlib line style for that plot (default "b-", a solid blue line).
     node : int or None
         Expected sensor node (3 or 5), checked against |y/r| near 300 Hz; the sweep also checks that
         scope 2 carries r. A mismatch prints a SETUP WARNING (also in res.setup_warnings). Inside
@@ -599,7 +620,7 @@ def frequency_sweep(f_start=10.0, f_stop=3000.0, steps=201, amp=0.1, offset=1.65
             dwf.FDwfAnalogInChannelOffsetSet(h, c_int(ch), c_double(offset))
         dwf.FDwfAnalogInTriggerSourceSet(h, c_byte(0))
         fs_act = c_double()
-        live = _LivePlot(f_start, f_stop, amp) if plot else None
+        live = _LivePlot(f_start, f_stop, amp, mag_scale=mag_scale, style=style) if plot else None
         for i, hz in _progress(enumerate(f), steps, "Sweep", verbose):
             dwf.FDwfAnalogOutNodeFrequencySet(h, c_int(0), c_int(0), c_double(hz))
             dwf.FDwfAnalogOutConfigure(h, c_int(0), c_int(1))
