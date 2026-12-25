@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-__version__ = "16.06-0.9"
+__version__ = "16.06-0.10"
 
 # WaveForms SDK constants (from dwfconstants.py)
 _funcSine = 1
@@ -134,6 +134,87 @@ class SetupNotConfirmed(Exception):
 
 CHECK_SETUP = True   # set ad2.CHECK_SETUP = False to skip the setup checks (run_button, confirm_setup)
 
+# ---------------- automatic checks of the wiring, from the captured data ----------------
+# The expected setup (sensor node, scope 2 on W1 or unplugged) comes from the node=/scope2= arguments
+# of square_wave_test / frequency_sweep or, inside run_button, from its checklist text.
+_EXPECT = {}
+
+
+def _parse_setup(conditions):
+    """Read the expected node and scope-2 state from checklist text such as
+    'Sensor (A9) and scope 1+ on Node 5' and 'Scope 2+ UNPLUGGED' / 'Scope 2+ on W1'."""
+    import re
+    txt = " ".join(conditions)
+    exp = {}
+    m = re.search(r"[Nn]ode\s*(\d)", txt)
+    if m:
+        exp["node"] = int(m.group(1))
+    s2 = [c.lower() for c in conditions if re.search(r"scope\s*2", c, re.I)]
+    if s2:
+        exp["scope2"] = not any("unplug" in c for c in s2)
+    return exp
+
+
+def _warn_setup(res, msgs):
+    res.setup_warnings = msgs
+    for m in msgs:
+        print(f"*** SETUP WARNING: {m}")
+
+
+def _check_square(res, node, scope2):
+    """Compare a square-wave record with the expected node / scope-2 state; returns warning strings.
+    Node: G5 (Node 5) stays flat for about 1 ms after the step (measured |y| < 0.06 of the step at
+    0.3-0.7 ms); G3 (Node 3) is most of the way there (0.8-0.97). Scope 2: on W1 it shows the full
+    step 2*amp; unplugged it shows almost nothing."""
+    t, msgs = res.t, []
+    pre = (t > -0.004) & (t < -1e-4)
+    post = t > t[-1] - 0.01
+    dr_rel = (res.ch2[post].mean() - res.ch2[pre].mean()) / (2 * res.amp)
+    if scope2 is True and abs(dr_rel) < 0.5:
+        msgs.append(f"scope 2 shows only {100 * dr_rel:.0f}% of the step in r, but it should be on W1.")
+    elif scope2 is False and abs(dr_rel) > 0.5:
+        msgs.append(f"scope 2 shows the step in r ({100 * dr_rel:.0f}%), but it should be UNPLUGGED "
+                    "(its edge couples into scope 1 as a small wrong-way dip).")
+    if node in (3, 5):
+        early = (t > 0.3e-3) & (t < 0.7e-3)
+        y_early = (res.ch1[early].mean() - res.ch1[pre].mean()) / (2 * res.amp)
+        if node == 5 and y_early > 0.2:
+            msgs.append(f"y reached {100 * y_early:.0f}% of the step within 0.7 ms. At Node 5 it stays flat "
+                        "for about 1 ms, so the sensor/scope 1+ look like they are on a faster node "
+                        "(Node 3?). Check A9 and scope 1+.")
+        elif node == 3 and y_early < 0.4:
+            msgs.append(f"y reached only {100 * y_early:.0f}% of the step within 0.7 ms. At Node 3 it is "
+                        "most of the way there by then, so the sensor/scope 1+ look like they are on a "
+                        "slower node (Node 5?). Check A9 and scope 1+.")
+    return msgs
+
+
+def _check_sweep(res, node):
+    """Sweep checks: scope 2 must carry r (|r| about amp), and |y/r| near 300 Hz tells Node 3
+    (about 0.97 measured) from Node 5 (about 0.1)."""
+    msgs = []
+    if np.median(res.mag_r) < 0.5:
+        msgs.append(f"scope 2 sees only {100 * np.median(res.mag_r):.0f}% of the W1 amplitude: the sweep "
+                    "needs scope 2+ on W1 as the reference, so |y/r| above is not valid.")
+    elif node in (3, 5) and res.f[0] <= 300 <= res.f[-1]:
+        m300 = float(np.interp(np.log(300), np.log(res.f), res.mag))
+        if node == 5 and m300 > 0.5:
+            msgs.append(f"|y/r| = {m300:.2f} at 300 Hz. At Node 5 the loop has rolled off well below "
+                        "that, so the sensor/scope 1+ look like they are on Node 3. Check A9 and scope 1+.")
+        elif node == 3 and m300 < 0.5:
+            msgs.append(f"|y/r| = {m300:.2f} at 300 Hz. At Node 3 it is still close to 1 there, so the "
+                        "sensor/scope 1+ look like they are on Node 5. Check A9 and scope 1+.")
+    return msgs
+
+
+def _run_with_expect(conditions, run):
+    global _EXPECT
+    _EXPECT = _parse_setup(conditions)
+    try:
+        return run()
+    finally:
+        _EXPECT = {}
+
 
 def _skip_check(check, test, conditions):
     """True if the setup check is turned off (check=False, or check=None and ad2.CHECK_SETUP False)."""
@@ -166,7 +247,7 @@ def run_button(test, conditions, run, label="Wiring is correct: run", check=None
     from IPython.display import display
     job = SimpleNamespace(result=None, done=False)
     if _skip_check(check, test, conditions):
-        job.result = run()
+        job.result = _run_with_expect(conditions, run)
         job.done = True
         return job
     items = "".join(f"<li>{c}</li>" for c in conditions)
@@ -181,7 +262,7 @@ def run_button(test, conditions, run, label="Wiring is correct: run", check=None
         out.clear_output()
         with out:
             try:
-                job.result = run()
+                job.result = _run_with_expect(conditions, run)
                 job.done = True
             finally:
                 btn.disabled = False
@@ -224,7 +305,7 @@ def confirm_setup(test, conditions, check=None):
 
 def square_wave_test(amp=0.1, freq=5.0, offset=1.65, n_avg=32, fs=100e3, t_before=0.005, t_window=0.05,
                      ch_range=5.0, trigger="W1", trig_level=1.65, filename=None, verbose=True,
-                     plot=True):
+                     plot=True, node=None, scope2=None):
     """
     Apply a square wave on W1 and record scope channels 1 and 2 around its rising edges.
 
@@ -250,6 +331,10 @@ def square_wave_test(amp=0.1, freq=5.0, offset=1.65, n_avg=32, fs=100e3, t_befor
         If given, save "Time (s), Channel 1 (V), Channel 2 (V)" to this CSV file.
     plot : bool
         If True (default), plot ch1 (y) and ch2 (r) against time (ms).
+    node, scope2 : int / bool or None
+        Expected setup, checked against the data: node = 3 or 5 (where A9 and scope 1+ are) and
+        scope2 = True (on W1) or False (unplugged). A mismatch prints a SETUP WARNING (also in
+        res.setup_warnings). Inside run_button they are taken from its checklist.
 
     Returns
     -------
@@ -331,11 +416,14 @@ def square_wave_test(amp=0.1, freq=5.0, offset=1.65, n_avg=32, fs=100e3, t_befor
         ax.set_xlabel("Time [ms]"); ax.set_ylabel("V"); ax.grid(True, alpha=0.4); ax.legend()
         ax.set_title(f"Raw scope data (V): amp {amp} V, avg of {n_avg}", loc="left")
         plt.show()
+    node = _EXPECT.get("node") if node is None else node
+    scope2 = _EXPECT.get("scope2") if scope2 is None else scope2
+    _warn_setup(res, _check_square(res, node, scope2))
     return res
 
 
 def frequency_sweep(f_start=10.0, f_stop=3000.0, steps=201, amp=0.1, offset=1.65, min_periods=16,
-                    settle=0.05, ch_range=5.0, filename=None, verbose=True, plot=True):
+                    settle=0.05, ch_range=5.0, filename=None, verbose=True, plot=True, node=None):
     """
     Measure the frequency response y/r with W1 = r, like the WaveForms Network Analyzer (Bode).
 
@@ -366,6 +454,10 @@ def frequency_sweep(f_start=10.0, f_stop=3000.0, steps=201, amp=0.1, offset=1.65
     plot : bool
         If True (default), plot |y/r| and the phase of y/r against frequency (log axis); the plot
         fills in while the sweep runs.
+    node : int or None
+        Expected sensor node (3 or 5), checked against |y/r| near 300 Hz; the sweep also checks that
+        scope 2 carries r. A mismatch prints a SETUP WARNING (also in res.setup_warnings). Inside
+        run_button the node is taken from its checklist.
 
     Returns
     -------
@@ -455,6 +547,7 @@ def frequency_sweep(f_start=10.0, f_stop=3000.0, steps=201, amp=0.1, offset=1.65
                   f"({res.warnings[0]:.0f}-{res.warnings[-1]:.0f} Hz); reduce amp.")
     if live:
         live.finish(f, H)
+    _warn_setup(res, _check_sweep(res, _EXPECT.get("node") if node is None else node))
     return res
 
 
