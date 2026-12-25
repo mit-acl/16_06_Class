@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-__version__ = "16.06-0.6"
+__version__ = "16.06-0.7"
 
 # WaveForms SDK constants (from dwfconstants.py)
 _funcSine = 1
@@ -364,9 +364,21 @@ def read_sweep(filename):
 
 
 def read_square_wave(filename):
-    """Read a CSV saved by square_wave_test; returns the same SimpleNamespace (t, ch1, ch2)."""
+    """
+    Read a CSV saved by square_wave_test; returns the same SimpleNamespace (t, ch1, ch2), plus amp,
+    freq and offset parsed from the header line (None if the header is missing), so a reloaded record
+    works with normalize_step(res, use_ch2=False).
+    """
+    import re
     d = np.loadtxt(filename, delimiter=",", comments="#")
-    return SimpleNamespace(t=d[:, 0], ch1=d[:, 1], ch2=d[:, 2])
+    with open(filename) as fh:
+        head = fh.readline()
+    def _num(pattern):
+        m = re.search(pattern, head)
+        return float(m.group(1)) if m else None
+    return SimpleNamespace(t=d[:, 0], ch1=d[:, 1], ch2=d[:, 2],
+                           amp=_num(r"amp ([-+0-9.eE]+) V"), freq=_num(r"([-+0-9.eE]+) Hz"),
+                           offset=_num(r"offset ([-+0-9.eE]+) V"))
 
 
 def normalize_step(res, dr=None, t_settle=0.01, use_ch2=True):
@@ -382,6 +394,8 @@ def normalize_step(res, dr=None, t_settle=0.01, use_ch2=True):
     t = res.t
     pre = (t > -0.004) & (t < -1e-4)
     if dr is None and not use_ch2:
+        if getattr(res, "amp", None) is None:
+            raise ValueError("use_ch2=False needs res.amp (W1 amplitude); pass dr= instead")
         dr = 2 * res.amp
     if dr is None:
         post = t > t[-1] - t_settle
