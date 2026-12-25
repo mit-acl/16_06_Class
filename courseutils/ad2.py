@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-__version__ = "16.06-0.7"
+__version__ = "16.06-0.8"
 
 # WaveForms SDK constants (from dwfconstants.py)
 _funcSine = 1
@@ -117,6 +117,36 @@ def _open(dwf):
         raise RuntimeError("Could not open the AD2. Close the WaveForms app (only one program can use the AD2) "
                            "and check the USB cable.")
     return h
+
+
+class SetupNotConfirmed(Exception):
+    """Raised by confirm_setup when the bench setup is not confirmed (stops "Run All" too)."""
+
+
+def confirm_setup(test, conditions):
+    """
+    Ask the user to confirm the bench setup before a capture. Put it first in each capture cell:
+
+        ad2.confirm_setup("G3 square wave, Kff = 0", [
+            "Sensor (A9) and scope 1+ on Node 3",
+            "T4 running Lab3.ino with use_Kd = false, Kp = 5.0, Kff = 0.0 (uploaded)",
+            "Scope 2+ on W1",
+        ])
+
+    Prints the checklist and waits for 'y'. Any other answer (or no way to answer, e.g. a batch run)
+    raises SetupNotConfirmed, so the cell stops before the AD2 is touched or a data file is written.
+    """
+    print(f"About to run: {test}\nConfirm the bench is set up like this:")
+    for c in conditions:
+        print(f"  [ ] {c}")
+    sys.stdout.flush()
+    try:
+        ans = input("All correct? Type y to run: ")
+    except (EOFError, OSError, RuntimeError):     # no way to ask (batch run, no stdin)
+        ans = ""
+    if ans.strip().lower() not in ("y", "yes"):
+        raise SetupNotConfirmed(f"Not run: {test}. Fix the setup, then run this cell again.")
+    print("Confirmed.")
 
 
 def square_wave_test(amp=0.1, freq=5.0, offset=1.65, n_avg=32, fs=100e3, t_before=0.005, t_window=0.05,
