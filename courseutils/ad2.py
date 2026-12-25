@@ -1,0 +1,385 @@
+"""
+courseutils.ad2 -- record data from the Analog Discovery 2 (AD2) in Python, without the WaveForms GUI.
+
+Uses the WaveForms SDK library (dwf), which is installed together with the WaveForms application on
+Windows, macOS and Linux. Only one program can use the AD2 at a time: close the WaveForms app first.
+
+Typical use (square-wave / step test):
+
+    import courseutils.ad2 as ad2
+    res = ad2.square_wave_test(amp=0.1, filename="data/sq_G3_K5_ff0.csv")
+    t, y = ad2.normalize_step(res)          # y normalized by the step in r (scope channel 2)
+    plt.plot(1e3*t, y)
+
+Frequency response (like the WaveForms Network Analyzer):
+
+    sw = ad2.frequency_sweep(10, 3000, filename="data/G3_cl_K5_ff1.csv")
+    plt.semilogx(sw.f, sw.mag)              # |y/r|
+
+Wiring for both: W1 = reference r (also to scope 2+), scope 1+ = output y, scope 1- and 2- to ground.
+"""
+import sys
+import time
+from ctypes import cdll, c_int, c_double, c_byte, byref
+from types import SimpleNamespace
+
+import numpy as np
+
+__version__ = "16.06-0.4"
+
+# WaveForms SDK constants (from dwfconstants.py)
+_funcSine = 1
+_funcSquare = 2
+_trigsrcDetectorAnalogIn = 2
+_trigsrcAnalogOut1 = 7
+_trigtypeEdge = 0
+_trigcondRisingPositive = 0
+_DwfStateDone = 2
+
+
+def _load_dwf():
+    """Load the WaveForms SDK library for this operating system."""
+    try:
+        if sys.platform.startswith("win"):
+            return cdll.dwf
+        if sys.platform.startswith("darwin"):
+            return cdll.LoadLibrary("/Library/Frameworks/dwf.framework/dwf")
+        return cdll.LoadLibrary("libdwf.so")
+    except OSError as err:
+        raise RuntimeError("Could not load the WaveForms SDK library (dwf). Is WaveForms installed?") from err
+
+
+def _progress(iterable, total, desc, show):
+    """Progress bar: tqdm if installed (works in Jupyter and terminals), else a plain text bar."""
+    if not show:
+        return iterable
+    try:
+        from tqdm.auto import tqdm
+        return tqdm(iterable, total=total, desc=desc)
+    except ImportError:
+        def gen():
+            for k, item in enumerate(iterable):
+                n = int(30 * (k + 1) / total)
+                print(f"\r{desc}: [{'#' * n}{'.' * (30 - n)}] {k + 1}/{total}", end="", flush=True)
+                yield item
+            print()
+        return gen()
+
+
+class _LivePlot:
+    """Bode-style plot (|y/r| and phase) that fills in while the sweep runs, like the WaveForms GUI.
+    In Jupyter (inline backend) it updates one displayed image; with a GUI backend it updates the window."""
+
+    def __init__(self, f_start, f_stop, amp, every=1.0):
+        import matplotlib
+        import matplotlib.pyplot as plt
+        self.plt, self.every, self.t_last = plt, every, 0.0
+        self.inline = "inline" in matplotlib.get_backend().lower()
+        self.fig, self.ax = plt.subplots(2, 1, figsize=(7, 5), sharex=True, constrained_layout=True)
+        self.l_mag, = self.ax[0].semilogx([], [], ".-", ms=3)
+        self.l_ph, = self.ax[1].semilogx([], [], ".-", ms=3)
+        self.ax[0].set_ylabel("|y/r|")
+        self.ax[1].set_ylabel("Phase of y/r [deg]"); self.ax[1].set_xlabel("Frequency [Hz]")
+        self.ax[0].set_title(f"Frequency sweep: amp {amp} V", loc="left")
+        for a in self.ax:
+            a.set_xlim(f_start, f_stop); a.grid(True, which="both", alpha=0.4)
+        if self.inline:
+            from IPython.display import display
+            self.handle = display(self.fig, display_id=True)
+        else:
+            plt.ion(); plt.show(block=False)
+
+    def update(self, f, H, force=False):
+        if not force and time.time() - self.t_last < self.every:
+            return
+        self.t_last = time.time()
+        self.l_mag.set_data(f, np.abs(H))
+        self.l_ph.set_data(f, np.degrees(np.unwrap(np.angle(H))))
+        for a in self.ax:
+            a.relim(); a.autoscale_view(scalex=False)
+        if self.inline:
+            self.handle.update(self.fig)
+        else:
+            self.fig.canvas.draw_idle(); self.plt.pause(0.001)
+
+    def finish(self, f, H):
+        self.update(f, H, force=True)
+        if self.inline:
+            self.plt.close(self.fig)          # already displayed; avoid a second copy
+        else:
+            self.plt.ioff(); self.plt.show()
+
+
+def _open(dwf):
+    h = c_int()
+    dwf.FDwfDeviceOpen(c_int(-1), byref(h))
+    if h.value == 0:
+        raise RuntimeError("Could not open the AD2. Close the WaveForms app (only one program can use the AD2) "
+                           "and check the USB cable.")
+    return h
+
+
+def square_wave_test(amp=0.1, freq=5.0, offset=1.65, n_avg=32, fs=100e3, t_before=0.005, t_window=0.05,
+                     ch_range=5.0, trigger="W1", trig_level=1.65, filename=None, verbose=True,
+                     plot=True):
+    """
+    Apply a square wave on W1 and record scope channels 1 and 2 around its rising edges.
+
+    Parameters
+    ----------
+    amp : float
+        W1 amplitude in V; the step in r is 2*amp (e.g. 0.1 -> a 0.2 V step).
+    freq, offset : float
+        W1 frequency (Hz) and offset (V). Each half period (1/(2 freq)) must be long enough for the
+        system to settle; 5 Hz gives 100 ms.
+    n_avg : int
+        Number of triggered captures to average (reduces noise by about sqrt(n_avg)). Use 1 to see the noise.
+    fs : float
+        Sample rate (Hz).
+    t_before, t_window : float
+        Record from t = -t_before to t = t_window - t_before (s); t = 0 is the rising edge of r.
+    ch_range : float
+        Scope input range (V, total); 5 V covers 0-2.5 V signals around a 1.65 V bias... and +-2.5 V.
+    trigger : "W1" or "ch2"
+        "W1" triggers on the waveform generator itself (robust); "ch2" triggers on scope channel 2
+        rising through trig_level.
+    filename : str or None
+        If given, save "Time (s), Channel 1 (V), Channel 2 (V)" to this CSV file.
+    plot : bool
+        If True (default), plot ch1 (y) and ch2 (r) against time (ms).
+
+    Returns
+    -------
+    SimpleNamespace with t, ch1, ch2 (numpy arrays, volts) and the settings used.
+    """
+    dwf = _load_dwf()
+    h = _open(dwf)
+    N = int(round(t_window * fs))
+    pos = t_window / 2 - t_before          # trigger position relative to the buffer center
+    try:
+        # W1: square wave
+        dwf.FDwfAnalogOutNodeEnableSet(h, c_int(0), c_int(0), c_int(1))
+        dwf.FDwfAnalogOutNodeFunctionSet(h, c_int(0), c_int(0), c_byte(_funcSquare))
+        dwf.FDwfAnalogOutNodeFrequencySet(h, c_int(0), c_int(0), c_double(freq))
+        dwf.FDwfAnalogOutNodeAmplitudeSet(h, c_int(0), c_int(0), c_double(amp))
+        dwf.FDwfAnalogOutNodeOffsetSet(h, c_int(0), c_int(0), c_double(offset))
+        dwf.FDwfAnalogOutConfigure(h, c_int(0), c_int(1))
+        time.sleep(0.5)
+
+        # Scope
+        dwf.FDwfAnalogInFrequencySet(h, c_double(fs))
+        dwf.FDwfAnalogInBufferSizeSet(h, c_int(N))
+        for ch in (0, 1):
+            dwf.FDwfAnalogInChannelEnableSet(h, c_int(ch), c_int(1))
+            dwf.FDwfAnalogInChannelRangeSet(h, c_int(ch), c_double(ch_range))
+            dwf.FDwfAnalogInChannelOffsetSet(h, c_int(ch), c_double(0.0))
+        if trigger == "W1":
+            dwf.FDwfAnalogInTriggerSourceSet(h, c_byte(_trigsrcAnalogOut1))
+        else:
+            dwf.FDwfAnalogInTriggerSourceSet(h, c_byte(_trigsrcDetectorAnalogIn))
+            dwf.FDwfAnalogInTriggerChannelSet(h, c_int(1))
+            dwf.FDwfAnalogInTriggerLevelSet(h, c_double(trig_level))
+            dwf.FDwfAnalogInTriggerHysteresisSet(h, c_double(0.05))
+        dwf.FDwfAnalogInTriggerTypeSet(h, c_int(_trigtypeEdge))
+        dwf.FDwfAnalogInTriggerConditionSet(h, c_int(_trigcondRisingPositive))
+        dwf.FDwfAnalogInTriggerAutoTimeoutSet(h, c_double(0))
+        dwf.FDwfAnalogInTriggerPositionSet(h, c_double(pos))
+        dwf.FDwfAnalogInConfigure(h, c_int(1), c_int(0))
+        time.sleep(0.5)
+
+        buf = (c_double * N)()
+        s1, s2 = np.zeros(N), np.zeros(N)
+        sts = c_byte()
+        timeout = 2 / freq + 1
+        for _ in _progress(range(n_avg), n_avg, "Averaging", verbose and n_avg > 1):
+            dwf.FDwfAnalogInConfigure(h, c_int(0), c_int(1))
+            t0 = time.time()
+            while True:
+                dwf.FDwfAnalogInStatus(h, c_int(1), byref(sts))
+                if sts.value == _DwfStateDone:
+                    break
+                if time.time() - t0 > timeout:
+                    raise RuntimeError("No trigger: check the W1 connection (and scope 2+ if trigger='ch2').")
+                time.sleep(0.005)
+            dwf.FDwfAnalogInStatusData(h, c_int(0), buf, c_int(N)); s1 += np.frombuffer(buf)
+            dwf.FDwfAnalogInStatusData(h, c_int(1), buf, c_int(N)); s2 += np.frombuffer(buf)
+    finally:
+        dwf.FDwfAnalogOutConfigure(h, c_int(0), c_int(0))
+        dwf.FDwfDeviceCloseAll()
+
+    t = (np.arange(N) - N / 2) / fs + pos
+    res = SimpleNamespace(t=t, ch1=s1 / n_avg, ch2=s2 / n_avg, amp=amp, freq=freq, offset=offset,
+                          n_avg=n_avg, fs=fs)
+    if filename:
+        np.savetxt(filename, np.column_stack([res.t, res.ch1, res.ch2]), delimiter=",",
+                   header=f"AD2 square wave: W1 amp {amp} V, {freq} Hz, offset {offset} V, avg of {n_avg}\n"
+                          "Time (s),Channel 1 (V),Channel 2 (V)", comments="#")
+        if verbose:
+            print(f"Saved {filename}")
+    if verbose:
+        pre, post = t < -1e-4, t > t[-1] - 0.01
+        print(f"ch2 (r): {res.ch2[pre].mean():.3f} -> {res.ch2[post].mean():.3f} V;  "
+              f"ch1 (y): {res.ch1[pre].mean():.3f} -> {res.ch1[post].mean():.3f} V")
+    if plot:
+        import matplotlib.pyplot as plt
+        fig, ax = plt.subplots(figsize=(7, 3.5), constrained_layout=True)
+        ax.plot(1e3 * t, res.ch1, label="ch1 (y)")
+        ax.plot(1e3 * t, res.ch2, label="ch2 (r)")
+        ax.set_xlabel("Time [ms]"); ax.set_ylabel("V"); ax.grid(True, alpha=0.4); ax.legend()
+        ax.set_title(f"Square-wave test: amp {amp} V, avg of {n_avg}", loc="left")
+        plt.show()
+    return res
+
+
+def frequency_sweep(f_start=10.0, f_stop=3000.0, steps=201, amp=0.1, offset=1.65, min_periods=16,
+                    settle=0.05, ch_range=5.0, filename=None, verbose=True, plot=True):
+    """
+    Measure the frequency response y/r with W1 = r, like the WaveForms Network Analyzer (Bode).
+
+    Wiring (same as square_wave_test): W1 = reference r (also to scope 2+), scope 1+ = output y,
+    scope 1- and 2- to ground. Scope channel 2 (r) is the reference, so the result is y/r measured
+    directly, independent of the exact W1 amplitude.
+
+    Parameters
+    ----------
+    f_start, f_stop : float
+        Sweep range (Hz), log spaced with `steps` points.
+    amp, offset : float
+        W1 sine amplitude and offset (V). Keep offset at 1.65 V when the Teensy is in the loop.
+        Keep amp small (0.1 V) in closed loop: at high frequency the controller output u is several
+        times r and clips at the DAC limits, which makes |y/r| look too small.
+    min_periods : int
+        Minimum number of periods averaged at each frequency (as in WaveForms "MinPeriods").
+        Low frequencies are slow: 16 periods at 10 Hz is 1.6 s.
+    settle : float
+        Extra wait (s) after each frequency change, on top of 2 periods, before measuring.
+    ch_range : float
+        Scope input range (V, total), centered on `offset`.
+    filename : str or None
+        If given, save a CSV with the same columns as the WaveForms Network Analyzer export:
+        "Frequency (Hz), Channel 1 Magnitude (X), Channel 1 Phase (deg), Channel 2 Magnitude (X)",
+        where Channel 1 is relative to Channel 2 (i.e. |y/r| and the phase of y/r) and Channel 2 is
+        |r| relative to the W1 amplitude.
+    plot : bool
+        If True (default), plot |y/r| and the phase of y/r against frequency (log axis); the plot
+        fills in while the sweep runs.
+
+    Returns
+    -------
+    SimpleNamespace with f (Hz), mag (|y/r|), phase (deg, of y/r), mag_r (|r|/amp), H (complex y/r)
+    and the settings used.
+    """
+    # Done with plain W1 + scope captures (sine-fit / single-frequency DFT on each channel): the SDK's
+    # AnalogImpedance ("network analyzer") functions returned NaN gains with WaveForms SDK 3.20.1.
+    dwf = _load_dwf()
+    h = _open(dwf)
+    f = np.logspace(np.log10(f_start), np.log10(f_stop), steps)
+    H, mag_r, warn_f = np.zeros(steps, complex), np.zeros(steps), []
+    sts = c_byte()
+    t_start = time.time()
+    lo, hi = offset - ch_range / 2 + 0.02, offset + ch_range / 2 - 0.02
+    try:
+        nmin, nmax = c_int(), c_int()
+        dwf.FDwfAnalogInBufferSizeInfo(h, byref(nmin), byref(nmax))
+        n_max = nmax.value
+        # W1: sine
+        dwf.FDwfAnalogOutNodeEnableSet(h, c_int(0), c_int(0), c_int(1))
+        dwf.FDwfAnalogOutNodeFunctionSet(h, c_int(0), c_int(0), c_byte(_funcSine))
+        dwf.FDwfAnalogOutNodeAmplitudeSet(h, c_int(0), c_int(0), c_double(amp))
+        dwf.FDwfAnalogOutNodeOffsetSet(h, c_int(0), c_int(0), c_double(offset))
+        # Scope: both channels, no trigger (only the phase between the channels matters)
+        for ch in (0, 1):
+            dwf.FDwfAnalogInChannelEnableSet(h, c_int(ch), c_int(1))
+            dwf.FDwfAnalogInChannelRangeSet(h, c_int(ch), c_double(ch_range))
+            dwf.FDwfAnalogInChannelOffsetSet(h, c_int(ch), c_double(offset))
+        dwf.FDwfAnalogInTriggerSourceSet(h, c_byte(0))
+        fs_act = c_double()
+        live = _LivePlot(f_start, f_stop, amp) if plot else None
+        for i, hz in _progress(enumerate(f), steps, "Sweep", verbose):
+            dwf.FDwfAnalogOutNodeFrequencySet(h, c_int(0), c_int(0), c_double(hz))
+            dwf.FDwfAnalogOutConfigure(h, c_int(0), c_int(1))
+            time.sleep(settle + 2.0 / hz)                       # let the circuit reach steady state
+            # record min_periods periods with as many samples as the buffer allows
+            dwf.FDwfAnalogInFrequencySet(h, c_double(min(100e6, hz * (n_max // min_periods))))
+            dwf.FDwfAnalogInFrequencyGet(h, byref(fs_act))
+            fs = fs_act.value
+            N = min(n_max, int(np.ceil(min_periods / hz * fs)))
+            dwf.FDwfAnalogInBufferSizeSet(h, c_int(N))
+            dwf.FDwfAnalogInConfigure(h, c_int(1), c_int(1))
+            t0 = time.time()
+            while True:
+                dwf.FDwfAnalogInStatus(h, c_int(1), byref(sts))
+                if sts.value == _DwfStateDone:
+                    break
+                if time.time() - t0 > 5 + 2 * N / fs:
+                    raise RuntimeError("Sweep timed out: check the AD2 connection.")
+                time.sleep(0.001)
+            buf = (c_double * N)()
+            dwf.FDwfAnalogInStatusData(h, c_int(0), buf, c_int(N)); y = np.frombuffer(buf).copy()
+            dwf.FDwfAnalogInStatusData(h, c_int(1), buf, c_int(N)); r = np.frombuffer(buf).copy()
+            if min(y.min(), r.min()) < lo or max(y.max(), r.max()) > hi:
+                warn_f.append(hz)
+            # complex amplitude of each channel at hz (Hann window limits leakage from a non-integer
+            # number of periods; the window cancels in the ratio y/r)
+            tt = np.arange(N) / fs
+            win = np.hanning(N)
+            e = win * np.exp(-2j * np.pi * hz * tt)
+            Y, R = np.sum((y - y.mean()) * e), np.sum((r - r.mean()) * e)
+            H[i] = Y / R
+            mag_r[i] = 2 * abs(R) / win.sum() / amp
+            if live:
+                live.update(f[:i + 1], H[:i + 1])
+    finally:
+        dwf.FDwfAnalogOutConfigure(h, c_int(0), c_int(0))
+        dwf.FDwfDeviceCloseAll()
+
+    mag, phase = np.abs(H), np.degrees(np.unwrap(np.angle(H)))
+    res = SimpleNamespace(f=f, mag=mag, phase=phase, mag_r=mag_r, H=H,
+                          amp=amp, offset=offset, min_periods=min_periods, warnings=sorted(set(warn_f)))
+    if filename:
+        np.savetxt(filename, np.column_stack([f, mag, phase, res.mag_r]), delimiter=",",
+                   header=f"AD2 frequency sweep (courseutils.ad2): W1 amp {amp} V, offset {offset} V, "
+                          f"{f_start}-{f_stop} Hz, {steps} steps, MinPeriods {min_periods}\n"
+                          "Channel 1 relative to Channel 2 (y/r)\n"
+                          "Frequency (Hz),Channel 1 Magnitude (X),Channel 1 Phase (deg),Channel 2 Magnitude (X)",
+                   comments="#")
+        if verbose:
+            print(f"Saved {filename}")
+    if verbose:
+        print(f"Sweep took {time.time() - t_start:.0f} s")
+        if res.warnings:
+            print(f"Warning: input over range at {len(res.warnings)} frequencies "
+                  f"({res.warnings[0]:.0f}-{res.warnings[-1]:.0f} Hz); reduce amp.")
+    if live:
+        live.finish(f, H)
+    return res
+
+
+def read_sweep(filename):
+    """Read a CSV saved by frequency_sweep or exported by the WaveForms Network Analyzer.
+    Returns SimpleNamespace with f, mag, phase (Channel 1 columns). The phase is unwrapped (WaveForms
+    exports it wrapped to +-180 deg), so files from both sources plot the same way."""
+    d = np.loadtxt(filename, delimiter=",", comments=["#", "F"])
+    return SimpleNamespace(f=d[:, 0], mag=d[:, 1], phase=np.unwrap(d[:, 2], period=360.0))
+
+
+def read_square_wave(filename):
+    """Read a CSV saved by square_wave_test; returns the same SimpleNamespace (t, ch1, ch2)."""
+    d = np.loadtxt(filename, delimiter=",", comments="#")
+    return SimpleNamespace(t=d[:, 0], ch1=d[:, 1], ch2=d[:, 2])
+
+
+def normalize_step(res, dr=None, t_settle=0.01):
+    """
+    Normalize a square-wave record to a unit step starting at t = 0.
+
+    Subtracts the level of ch1 just before the edge and divides by the step in r, measured from ch2
+    (or given as dr, e.g. 2*amp, when ch2 is not on r). Returns (t, y) for t >= 0.
+    """
+    t = res.t
+    pre = (t > -0.004) & (t < -1e-4)
+    if dr is None:
+        post = t > t[-1] - t_settle
+        dr = res.ch2[post].mean() - res.ch2[pre].mean()
+    keep = t >= 0
+    return t[keep], (res.ch1[keep] - res.ch1[pre].mean()) / dr
