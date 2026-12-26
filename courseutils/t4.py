@@ -9,6 +9,7 @@ The board answers each command with the gains it is now using, e.g. "Kp=10.0000 
     t4.set_gains(Kp=5, Kff=1, Kd=0)          # G3: gain only
     t4.set_gains(Kp=10, Kff=1, Kd=10/600)    # G5: PD, zero at 600 rad/s
     t4.get_gains()                           # what the board is using now
+    t4.set_ts(1000)                          # sample period in us (Lab 3 runs at 50; Lab 5 bonus)
     t4.sat_reset(); ...; t4.sat_count()      # (cycles in which u clipped, all cycles) in between
 
 courseutils.ad2 uses sat_reset/sat_count around each capture when a Teensy is connected, and
@@ -23,7 +24,7 @@ import time
 import serial
 import serial.tools.list_ports
 
-__version__ = "16.06-0.2"
+__version__ = "16.06-0.3"
 
 BAUD = 115200
 PORT_HINT = ""   # set to part of the port name (e.g. "usbmodem1480" or "COM5") if the wrong port is picked
@@ -84,7 +85,7 @@ def find_port(preferred_port=None, verbose=False):
     return ranked[0].device
 
 
-_reply = re.compile(r"Kp=([-0-9.]+) Kff=([-0-9.]+) Kd=([-0-9.]+) use_Kd=(\d)(?: sat=(\d+) n=(\d+))?")
+_reply = re.compile(r"Kp=([-0-9.]+) Kff=([-0-9.]+) Kd=([-0-9.]+) use_Kd=(\d)(?: sat=(\d+) n=(\d+))?(?: Ts=(\d+))?")
 
 
 def find_teensy():
@@ -109,6 +110,8 @@ def _send(ser, line, timeout=1.0):
                        use_Kd=bool(int(m.group(4))))
             if m.group(5) is not None:
                 out.update(sat=int(m.group(5)), n=int(m.group(6)))
+            if m.group(7) is not None:
+                out.update(Ts_us=int(m.group(7)))
             return out
         if txt.startswith("unknown command"):
             raise RuntimeError(f"T4: {txt}")
@@ -149,6 +152,22 @@ def set_gains(Kp=None, Kff=None, Kd=None, port=None, verbose=True):
 def get_gains(port=None, verbose=True):
     """Ask the T4 which gains it is using now."""
     return set_gains(port=port, verbose=verbose)
+
+
+def set_ts(Ts_us, port=None, verbose=True):
+    """
+    Set the T4's sample period in microseconds (20 to 5000; Lab 3 uses 50) and check that the board
+    took it. The gains do not change. Returns the board's reply (dict, with Ts_us).
+    """
+    with _open(port) as ser:
+        got = _send(ser, f"ts {int(round(Ts_us))}")
+    if "Ts_us" not in got:
+        raise RuntimeError("The code on the T4 does not report Ts: upload the current Lab3.ino.")
+    if got["Ts_us"] != int(round(Ts_us)):
+        raise RuntimeError(f"T4 reports Ts = {got['Ts_us']} us, not {Ts_us} us (allowed: 20 to 5000)")
+    if verbose:
+        print(f"T4 sample period: Ts = {got['Ts_us']} us ({1e6/got['Ts_us']:g} Hz)")
+    return got
 
 
 def sat_reset(port=None):
