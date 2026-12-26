@@ -11,6 +11,7 @@ The board answers each command with the gains it is now using, e.g. "Kp=10.0000 
     t4.get_gains()                           # what the board is using now
     t4.set_ts(1000)                          # sample period in us (Lab 3 runs at 50; Lab 5 bonus)
     t4.sat_reset(); ...; t4.sat_count()      # (cycles in which u clipped, all cycles) in between
+    t4.set_system(P=500, Z=50, K=1.2)        # Lab2.ino: G(s) = K(s + 2 pi Z)/(s + 2 pi P), P, Z in Hz
 
 courseutils.ad2 uses sat_reset/sat_count around each capture when a Teensy is connected, and
 reports how often u saturated during the test.
@@ -24,7 +25,7 @@ import time
 import serial
 import serial.tools.list_ports
 
-__version__ = "16.06-0.3"
+__version__ = "16.06-0.4"
 
 BAUD = 115200
 PORT_HINT = ""   # set to part of the port name (e.g. "usbmodem1480" or "COM5") if the wrong port is picked
@@ -168,6 +169,47 @@ def set_ts(Ts_us, port=None, verbose=True):
     if verbose:
         print(f"T4 sample period: Ts = {got['Ts_us']} us ({1e6/got['Ts_us']:g} Hz)")
     return got
+
+
+_sys_reply = re.compile(r"P=([-0-9.]+) Z=([-0-9.]+) Gain=([-0-9.]+) Ts=(\d+)")
+
+
+def set_system(P=None, Z=None, K=None, port=None, verbose=True):
+    """
+    Lab2.ino: set the system G(s) = K (s + 2 pi Z)/(s + 2 pi P) on the T4 (P and Z in Hz) without
+    uploading, and check that the board took it. With no arguments, just reports what it is using.
+    The system restarts from rest. Returns dict(P, Z, K, Ts_us).
+    """
+    if (P is None) != (Z is None) or (P is None) != (K is None):
+        raise ValueError("give all three of P, Z, K (or none, to read them)")
+    line = "status" if P is None else f"sys {P:.6g} {Z:.6g} {K:.6g}"
+    with _open(port) as ser:
+        ser.reset_input_buffer()
+        ser.write((line + "\n").encode("ascii"))
+        t_end = time.time() + 1.0
+        while time.time() < t_end:
+            txt = ser.readline().decode("ascii", errors="replace").strip()
+            m = _sys_reply.search(txt)
+            if m:
+                got = dict(P=float(m.group(1)), Z=float(m.group(2)), K=float(m.group(3)), Ts_us=int(m.group(4)))
+                break
+            if txt.startswith("unknown command"):
+                raise RuntimeError(f"T4: {txt}")
+        else:
+            raise RuntimeError("No reply from the T4. Is the 2027 Lab2.ino uploaded, and is the serial "
+                               "monitor closed?")
+    for name, val in (("P", P), ("Z", Z), ("K", K)):
+        if val is not None and abs(got[name] - val) > 1e-3 * max(1.0, abs(val)):
+            raise RuntimeError(f"T4 reports {name} = {got[name]}, not {val} (out of range?)")
+    if verbose:
+        print(f"T4 system: P = {got['P']:g} Hz, Z = {got['Z']:g} Hz, K = {got['K']:g} "
+              f"(Ts = {got['Ts_us']} us)")
+    return got
+
+
+def get_system(port=None, verbose=True):
+    """Lab2.ino: which P, Z, K the T4 is using now."""
+    return set_system(port=port, verbose=verbose)
 
 
 def sat_reset(port=None):

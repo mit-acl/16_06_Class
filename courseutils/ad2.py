@@ -543,6 +543,7 @@ def square_wave_test(amp=0.1, freq=5.0, offset=1.65, n_avg=32, fs=100e3, t_befor
         fig, ax = plt.subplots(figsize=(7, 3.5), constrained_layout=True)
         ax.plot(1e3 * t, res.ch1, label="ch1 (y)")
         ax.plot(1e3 * t, res.ch2, label="ch2 (r)")
+        ax.set_xlim(1e3 * t[0], 1e3 * t[-1])
         ax.set_xlabel("Time [ms]"); ax.set_ylabel("V"); ax.grid(True, alpha=0.4); ax.legend()
         ax.set_title(f"Raw scope data (V): amp {amp} V, avg of {n_avg}", loc="left")
         plt.show()
@@ -665,6 +666,7 @@ def scope_test(func="sine", freq=10.0, amp=1.0, offset=1.65, periods=3, n_avg=1,
         fig, ax = plt.subplots(figsize=(7, 3.5), constrained_layout=True)
         ax.plot(1e3 * t, ch1, label=labels[0])
         ax.plot(1e3 * t, ch2, label=labels[1])
+        ax.set_xlim(1e3 * t[0], 1e3 * t[-1])
         ax.set_xlabel("Time [ms]"); ax.set_ylabel("V"); ax.grid(True, alpha=0.4); ax.legend()
         avg = f", avg of {n_avg}" if n_avg > 1 else ""
         ax.set_title(f"Scope: W1 {func}, {freq:g} Hz, amp {amp} V{avg}", loc="left")
