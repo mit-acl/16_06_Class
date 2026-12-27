@@ -308,6 +308,9 @@ def _report_sat(res, sat_n, verbose, f_sat=None, half_period=None):
             where += f", i.e. for about {1e3 * half_period * sat / n:.2g} ms after each edge"
         print(f"*** SATURATION WARNING: u clipped in {sat:,} of {n:,} control cycles while measuring{where}. "
               "That part of the data is not the linear response: reduce amp and repeat.")
+        if sat >= 0.9 * n:
+            print("    u clipped almost all the time: the loop is probably not closed. Check that the "
+                  "sensor wire (the measured node) is on T4 A9 before reducing amp.")
     elif verbose:
         print(f"Saturation check: u stayed inside the DAC range in all {n:,} control cycles while measuring.")
 
